@@ -1,0 +1,6 @@
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@600;700&display=swap');
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+* { box-sizing:border-box } body { margin:0; font-family:'DM Sans',sans-serif; color:#11213A; background:#F4F7FB } button,input { font:inherit } .serif { font-family:'Playfair Display',serif } .card { @apply bg-white border border-slate-100 rounded-2xl shadow-card; } .nav-item { @apply flex items-center gap-3 w-full rounded-xl px-3 py-2.5 text-sm font-medium text-slate-500 transition hover:bg-slate-100 hover:text-ink; } .nav-item.active { @apply bg-[#EAF3FF] text-[#2775CC]; } .metric { @apply border-r border-slate-100 pr-4 last:border-0; } .section-title { @apply text-base font-bold tracking-tight text-ink; }
+.activity-input { @apply mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-ink outline-none focus:border-[#4B96DF] focus:ring-2 focus:ring-[#EAF3FF]; }
