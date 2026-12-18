@@ -1,28 +1,64 @@
-from ..models import WeatherSnapshot
+"""Adapter that lets legacy callers use the activity heuristics engine.
 
-def evaluate(activity: str, w: WeatherSnapshot, indoor: bool=False, fabric: str='cotton', congestion_ratio: float | None=None):
-    reasons, score = [], 80
-    if w.precipitation_probability >= 50 and not indoor:
-        score -= 32; reasons.append('Elevated rain probability reduces outdoor suitability.')
-    if w.temperature < 10 and activity in {'walking','running','cycling'}:
-        score -= 18; reasons.append('Cool temperatures call for a warm layer.')
-    if w.wind_kph > 25:
-        score -= 12; reasons.append('Strong wind may reduce comfort.')
+DEPRECATED: the canonical scorer is activity_engine._score_slot.
+This module exists only so existing code paths that pass a WeatherSnapshot
+continue to work. New code should call evaluate_activity() directly.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from ..models import WeatherSnapshot
+from .activity_engine import _drying_range, _score_slot
+
+
+def evaluate(
+    activity: str,
+    w: WeatherSnapshot,
+    indoor: bool = False,
+    fabric: str = 'cotton',
+    congestion_ratio: float | None = None,
+) -> dict[str, Any]:
+    """Map a WeatherSnapshot into a forecast-shaped slot and reuse the heuristics scorer.
+
+    congestion_ratio is accepted for backward compatibility but is NOT used by
+    the heuristics engine (traffic is not a weather factor). It is surfaced in
+    the reasons list so callers can still see it was supplied.
+    """
+    slot: dict[str, Any] = w.model_dump() if hasattr(w, 'model_dump') else dict(w)
+    preferences: dict[str, Any] = {'indoor': indoor, 'fabric': fabric}
+
+    result = _score_slot(activity, slot, preferences)
+
+    reasons = list(result['reasons'])
     if activity == 'commute' and congestion_ratio is not None:
         if congestion_ratio < 0.5:
-            score -= 25; reasons.append('Heavy traffic is likely to slow your commute.')
+            reasons.append('Heavy traffic is likely to slow your commute (user-reported traffic signal).')
         elif congestion_ratio <= 0.8:
-            score -= 12; reasons.append('Moderate traffic may add time to your commute.')
+            reasons.append('Moderate traffic may add time to your commute (user-reported traffic signal).')
         else:
-            score -= 3; reasons.append('Traffic is moving close to free-flow speed.')
+            reasons.append('Traffic is moving close to free-flow speed (user-reported traffic signal).')
+
+    duration_range = None
+    estimated_duration = None
     if activity == 'laundry':
-        fabric_factor={'synthetic':.78,'cotton':1,'mixed':1.05,'wool':1.28,'denim':1.42}.get(fabric,1)
-        duration = round(max(1.5, (5 + (w.humidity-55)/18 - (w.temperature-20)/10 - w.wind_kph/25) * fabric_factor), 1)
-        if indoor: duration = round(duration * 1.5, 1)
-        setting='indoors' if indoor else 'outdoors'
-        reasons += [f'Estimated {fabric} drying time {setting}: {duration}–{duration + 1.5:.1f} hours.', 'Actual drying varies by load thickness, sun exposure, rack spacing and indoor airflow.']
-    else: duration = None
-    score = max(0, min(100, score))
-    label = 'Excellent' if score >= 80 else 'Suitable' if score >= 55 else 'Use caution'
-    duration_range = {'min': duration, 'max': round(duration + 1.5, 1)} if duration is not None else None
-    return {'activity': activity, 'suitability':label, 'score':score, 'estimated_duration_hours':duration, 'estimated_duration_range_hours':duration_range, 'confidence':'medium', 'reasons':reasons, 'weather_factors':w.model_dump()}
+        duration_range = _drying_range(slot, preferences)
+        estimated_duration = duration_range['min']
+        reasons.append(
+            f"Estimated {fabric} drying time {'indoors' if indoor else 'outdoors'}: "
+            f"{duration_range['min']}–{duration_range['max']} hours."
+        )
+        reasons.append('Actual drying varies by load thickness, sun exposure, rack spacing and indoor airflow.')
+
+    label = 'Excellent' if result['score'] >= 80 else 'Suitable' if result['score'] >= 55 else 'Use caution'
+    return {
+        'activity': activity,
+        'suitability': label,
+        'score': result['score'],
+        'eligible': result['eligible'],
+        'estimated_duration_hours': estimated_duration,
+        'estimated_duration_range_hours': duration_range,
+        'confidence': 'medium',
+        'reasons': reasons,
+        'weather_factors': slot,
+    }

@@ -20,8 +20,17 @@ def planner(request:PlannerRequest):
 def reschedule(request:RescheduleRequest):
     plan=request.plan.copy(); changed=False
     for item in plan.get('items',[]):
-        if item.get('id')==request.item_id and not item.get('fixed'):
-            item['time']=request.new_time; item['reason']='Time chosen by you.'; changed=True
+        if item.get('id') != request.item_id:
+            continue
+        can_reschedule = not item.get('fixed') or item.get('warning') or item.get('needs_attention')
+        if can_reschedule:
+            item['time'] = request.new_time
+            item['reason'] = 'Time changed by you after reviewing the planner suggestion.'
+            item.pop('warning', None)
+            item.pop('suggested_time', None)
+            item.pop('needs_attention', None)
+            item['factors'] = []
+            changed = True
     if not changed: return {'updated':False,'plan':plan,'message':'That activity cannot be rescheduled.'}
     plan['items'].sort(key=lambda x:x.get('time') or '99:99')
     store.save('latest_plan',plan)

@@ -81,6 +81,7 @@ class PlannerProfile(BaseModel):
     sleep_time: str = Field(pattern=r'^([01]\d|2[0-3]):[0-5]\d$')
     walking_minutes: int = Field(default=30, ge=10, le=180)
     laundry_needed: bool = False
+    mode: Literal['indoor', 'outdoor'] = 'outdoor'
 
 class Commitment(BaseModel):
     title: str = Field(min_length=1, max_length=120)
@@ -94,12 +95,17 @@ class HourlyForecast(BaseModel):
     wind_kph: float = Field(ge=0)
     precipitation_probability: int = Field(ge=0, le=100)
     condition: str = 'Unknown'
+    european_aqi: float | None = None
+    pm2_5: float | None = None
+    cloud_cover: float | None = Field(default=None, ge=0, le=100)
+    solar_radiation_w_m2: float | None = Field(default=None, ge=0)
 
 class PlannerRequest(BaseModel):
     date: str
     profile: PlannerProfile
     commitments: list[Commitment] = []
     hourly: list[HourlyForecast] = Field(min_length=1)
+    forecast_fetched_at: datetime | None = None
 
 class RescheduleRequest(BaseModel):
     plan: dict

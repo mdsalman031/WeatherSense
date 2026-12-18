@@ -32,6 +32,11 @@ FABRIC_FACTORS = {
     'denim': 1.42,
 }
 
+# Hard eligibility thresholds — a slot failing these is never recommended.
+EXERCISE_AQI_HARD_LIMIT = 200
+EXERCISE_COLD_HARD_LIMIT = 0
+EXERCISE_HEAT_HARD_LIMIT = 40
+
 
 def _hour(value: str) -> int:
     try:
@@ -58,33 +63,53 @@ def _in_time_preference(hour: int, preference: str) -> bool:
     )
 
 
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
 def _drying_range(slot: dict[str, Any], preferences: dict[str, Any]) -> dict[str, float]:
+    """Heuristic drying duration in hours. Clamped to [1.5, 24] for any fabric/load.
+
+    Model: base 5h for 5 kg cotton at 20°C, 55% humidity, 10 km/h wind.
+    Humidity, temperature, wind, solar, fabric, load, indoor, and fan all adjust.
+    """
     fabric = preferences.get('fabric', 'cotton')
     try:
-        load_kg = min(15.0, max(0.5, float(preferences.get('load_kg', 5))))
+        load_kg = _clamp(float(preferences.get('load_kg', 5)), 0.5, 15.0)
     except (TypeError, ValueError):
         load_kg = 5.0
+
     humidity = slot.get('humidity')
     temperature = slot.get('temperature')
     wind = slot.get('wind_kph')
+    solar = slot.get('solar_radiation_w_m2')
+
     base = 5.0 * (load_kg / 5.0) * FABRIC_FACTORS.get(fabric, 1.0)
+
     if humidity is not None:
-        base *= max(0.7, 1 + (humidity - 55) / 140)
+        # 55% is neutral; each +10% adds ~7% time, each -10% removes ~7%
+        base *= _clamp(1 + (humidity - 55) / 140, 0.70, 1.60)
     if temperature is not None:
-        base *= max(0.65, 1 - (temperature - 20) / 100)
+        # 20°C is neutral; colder slows drying, hotter accelerates
+        base *= _clamp(1 - (temperature - 20) / 100, 0.65, 1.35)
     if wind is not None:
-        base *= max(0.7, 1 - wind / 100)
+        # 10 km/h is neutral; stronger wind helps up to a point
+        base *= _clamp(1 - (wind - 10) / 100, 0.70, 1.15)
+
     if preferences.get('indoor', False):
         base *= 1.45
         if preferences.get('fan_available', False):
-            base *= 0.8
-    elif preferences.get('direct_sun') is True:
-        base *= 0.82
-    elif preferences.get('direct_sun') is False:
-        base *= 1.12
-    elif slot.get('solar_radiation_w_m2') is not None:
-        base *= 0.86 if slot['solar_radiation_w_m2'] >= 300 else 1.08 if slot['solar_radiation_w_m2'] < 50 else 1
-    return {'min': round(max(1, base * 0.75), 1), 'max': round(max(1.5, base * 1.35), 1)}
+            base *= 0.80
+    else:
+        # Outdoor: solar radiation is the only sun signal we trust
+        if solar is not None:
+            if solar >= 300:
+                base *= 0.85
+            elif solar < 50:
+                base *= 1.10
+
+    base = _clamp(base, 1.5, 24.0)
+    return {'min': round(max(1.0, base * 0.75), 1), 'max': round(min(24.0, max(1.5, base * 1.35)), 1)}
 
 
 def _score_slot(activity_id: str, slot: dict[str, Any], preferences: dict[str, Any]) -> dict[str, Any]:
@@ -119,13 +144,17 @@ def _score_slot(activity_id: str, slot: dict[str, Any], preferences: dict[str, A
         elif humidity <= 55:
             score += 5
             reasons.append('Relatively low humidity supports faster drying.')
-        if wind >= 5 and wind <= 25:
+        if 5 <= wind <= 25:
             score += 5
             reasons.append('A light-to-moderate breeze can improve outdoor airflow.')
         solar = slot.get('solar_radiation_w_m2')
         if not indoor and solar is not None and solar >= 300:
             score += 5
             reasons.append('Available solar radiation may support outdoor drying.')
+        if indoor and aqi is not None and aqi > 150:
+            score -= 15
+            reasons.append('Indoor drying during poor outdoor AQI may deposit fine particles on clothes.')
+
     elif activity_id == 'commute':
         mode = preferences.get('transport_mode', 'walking')
         if rain >= 60:
@@ -146,13 +175,21 @@ def _score_slot(activity_id: str, slot: dict[str, Any], preferences: dict[str, A
         if aqi is not None and aqi > 100:
             score -= 15
             reasons.append('Air quality is poor; consider limiting prolonged outdoor exposure.')
+
     elif activity_id in {'exercise', 'morning', 'health'}:
         intensity = preferences.get('intensity', 'moderate')
         sensitivity = preferences.get('sensitivity', 'none')
         activity_type = preferences.get('exercise_type', 'walking')
         heat_limit = 33 if sensitivity == 'heat' else 36
         cold_limit = 8 if sensitivity == 'cold' else 5
-        if feels_like >= heat_limit:
+
+        if feels_like >= EXERCISE_HEAT_HARD_LIMIT:
+            eligible = False
+            reasons.append('Feels-like temperature is dangerously high for outdoor activity.')
+        elif feels_like <= EXERCISE_COLD_HARD_LIMIT:
+            eligible = False
+            reasons.append('Feels-like temperature is dangerously low for outdoor activity.')
+        elif feels_like >= heat_limit:
             score -= 35
             reasons.append('High feels-like temperature increases heat discomfort; consider a cooler slot.')
         elif feels_like >= 32:
@@ -161,6 +198,7 @@ def _score_slot(activity_id: str, slot: dict[str, Any], preferences: dict[str, A
         elif feels_like <= cold_limit:
             score -= 25
             reasons.append('Cold conditions call for warm layers and a gradual start.')
+
         if activity_id == 'morning' and slot.get('_outside_daylight'):
             score -= 12
             reasons.append('This slot is outside the forecast daylight period.')
@@ -182,13 +220,18 @@ def _score_slot(activity_id: str, slot: dict[str, Any], preferences: dict[str, A
         if uv is not None and uv >= 8:
             score -= 18
             reasons.append('UV is very high; seek shade and use sun protection.')
-        if aqi is not None and aqi > 100:
+
+        if aqi is not None and aqi >= EXERCISE_AQI_HARD_LIMIT:
+            eligible = False
+            reasons.append('Air quality is hazardous; outdoor exertion is not recommended.')
+        elif aqi is not None and aqi > 100:
             score -= 25
             reasons.append('Air quality is poor; consider an indoor alternative.')
         if aqi is None:
             reasons.append('Air-quality data is unavailable for this forecast slot.')
         if activity_id == 'health' and (feels_like >= 32 or (aqi is not None and aqi > 80) or (uv is not None and uv >= 8)):
             reasons.append('People more sensitive to heat, air pollution, or strong UV may need additional precautions.')
+
     elif activity_id == 'home-care':
         if rain >= 50:
             score -= 30
@@ -200,6 +243,7 @@ def _score_slot(activity_id: str, slot: dict[str, Any], preferences: dict[str, A
             score -= 25
             reasons.append('Outdoor air quality is poor; avoid prolonged window ventilation.')
         reasons.append('Outdoor humidity alone cannot determine whether indoor ventilation will reduce indoor humidity.')
+
     elif activity_id == 'condensation':
         indoor_temperature = preferences.get('indoor_temperature')
         indoor_humidity = preferences.get('indoor_humidity')
@@ -225,6 +269,7 @@ def _score_slot(activity_id: str, slot: dict[str, Any], preferences: dict[str, A
             score -= 30
             reasons.append('Indoor temperature is close to the outdoor dew point; cool surfaces may be more moisture-prone.')
         reasons.append('This is an estimated environmental risk, not confirmation of condensation or mould.')
+
     elif activity_id == 'outdoor':
         if rain >= 60:
             score -= 30
@@ -243,6 +288,29 @@ def _score_slot(activity_id: str, slot: dict[str, Any], preferences: dict[str, A
         reasons.append('Consider an indoor alternative or a cooler, cleaner time window.')
     status = 'Good' if score >= 75 else 'Moderate' if score >= 50 else 'Poor'
     return {'score': score, 'status': status, 'reasons': reasons, 'eligible': eligible}
+
+
+def _confidence(activity_id: str, slots: list[dict[str, Any]], period: str, preferences: dict[str, Any]) -> str:
+    required = ('temperature', 'humidity', 'wind_kph', 'precipitation_probability')
+    if not slots or any(slot.get(key) is None for key in required for slot in slots[:min(3, len(slots))]):
+        return 'Low'
+    base = 'High' if period == 'today' else 'Medium'
+    checks = {
+        'exercise': ('european_aqi', 'uv_index'),
+        'health': ('european_aqi', 'uv_index'),
+        'home-care': ('european_aqi',),
+        'commute': ('visibility_km',),
+    }.get(activity_id, ())
+    for key in checks:
+        if any(slot.get(key) is None for slot in slots[:min(3, len(slots))]):
+            base = 'Medium' if base == 'High' else 'Low'
+    if activity_id == 'laundry' and not preferences.get('indoor', False) and any(slot.get('solar_radiation_w_m2') is None for slot in slots[:min(3, len(slots))]):
+        base = 'Medium' if base == 'High' else 'Low'
+    if activity_id == 'morning' and any(not slot.get('sunrise') or not slot.get('sunset') for slot in slots[:min(3, len(slots))]):
+        base = 'Medium' if base == 'High' else 'Low'
+    if activity_id == 'condensation' and not (preferences.get('indoor_temperature') is not None and preferences.get('indoor_humidity') is not None):
+        return 'Insufficient Data'
+    return base
 
 
 def evaluate_activity(
@@ -304,6 +372,7 @@ def evaluate_activity(
                 travel_minutes = max(5, min(600, float(preferences.get('normal_travel_duration_minutes', 30))))
             except (TypeError, ValueError):
                 travel_minutes = 30
+            # Number of hourly slots the journey overlaps (ceil so a 61-min trip checks 2 slots)
             travel_hours = max(1, ceil(travel_minutes / 60))
             travel_slots = all_slots[forecast_index:forecast_index + travel_hours]
             visibility_values = [item.get('visibility_km') for item in travel_slots if item.get('visibility_km') is not None]
@@ -328,33 +397,22 @@ def evaluate_activity(
                 entry['reasons'] = ['Rain is likely during the estimated drying period.']
         evaluated.append((entry, result['eligible']))
 
+    # Only eligible, non-insufficient slots can be recommended.
     ranked = sorted(
         (entry for entry, eligible in evaluated if eligible and entry['status'] != 'Insufficient Data'),
         key=lambda entry: entry['score'],
         reverse=True,
     )
     best = ranked[:4]
-    required = ('temperature', 'humidity', 'wind_kph', 'precipitation_probability')
-    data_complete = bool(slots) and all(all(slot.get(key) is not None for key in required) for slot in slots[:min(3, len(slots))])
-    confidence = 'High' if data_complete and period == 'today' else 'Medium' if data_complete and period == 'tomorrow' else 'Low'
-    if activity_id in {'exercise', 'health'} and any(slot.get('european_aqi') is None or slot.get('uv_index') is None for slot in slots[:3]):
-        confidence = 'Medium' if confidence == 'High' else 'Low'
-    if activity_id == 'home-care' and any(slot.get('european_aqi') is None for slot in slots[:3]):
-        confidence = 'Medium' if confidence == 'High' else 'Low'
-    if activity_id == 'laundry' and not preferences.get('indoor', False) and preferences.get('direct_sun') is None and any(slot.get('solar_radiation_w_m2') is None for slot in slots[:3]):
-        confidence = 'Medium' if confidence == 'High' else 'Low'
-    if activity_id == 'commute' and any(slot.get('visibility_km') is None for slot in slots[:3]):
-        confidence = 'Medium' if confidence == 'High' else 'Low'
-    if activity_id == 'morning' and any(not slot.get('sunrise') or not slot.get('sunset') for slot in slots[:3]):
-        confidence = 'Medium' if confidence == 'High' else 'Low'
-    if activity_id == 'condensation' and not (preferences.get('indoor_temperature') is not None and preferences.get('indoor_humidity') is not None):
-        confidence = 'Insufficient Data'
+
+    confidence = _confidence(activity_id, slots, period, preferences)
 
     current = forecast.get('current', {})
     observed = next((item for item in forecast.get('hourly', []) if item.get('is_observed')), None)
     observed_air = air_by_time.get(observed.get('time'), {}) if observed else {}
     current_slot = {**(observed or {}), **observed_air, **current}
     summary = _score_slot(activity_id, current_slot, preferences)
+
     response: dict[str, Any] = {
         'activity': activity,
         'period': period,
@@ -370,7 +428,7 @@ def evaluate_activity(
         'confidence': confidence,
         'reasons': summary['reasons'],
         'windows': best,
-        'alternatives': [entry for entry, _ in evaluated if entry not in best][:3],
+        'alternatives': [entry for entry, eligible in evaluated if eligible and entry not in best][:3],
         'limitations': [],
     }
 
@@ -423,6 +481,7 @@ def evaluate_activity(
                 'location_suitability': location_suitability,
             }
         response['limitations'].append('Drying times are approximate ranges; load thickness, garment spacing, sun, and indoor airflow can change actual results.')
+
     elif activity_id == 'commute':
         response['commute_context'] = {
             'transport_mode': preferences.get('transport_mode', 'walking'),
@@ -434,7 +493,7 @@ def evaluate_activity(
         }
         usual = preferences.get('usual_departure_time')
         if usual and ranked:
-            usual_window = next((item for item, _ in evaluated if item.get('time', '')[11:16] == usual), None)
+            usual_window = next((item for item, eligible in evaluated if item.get('time', '')[11:16] == usual), None)
             response['departure_comparison'] = {
                 'usual_departure_time': usual,
                 'usual_departure_status': usual_window['status'] if usual_window else 'Data unavailable',
@@ -443,12 +502,14 @@ def evaluate_activity(
             }
         response['limitations'].append('No route or travel-time API is configured. Nearby live traffic, when available, is not route-specific and is not forecast for future departures.')
         response['limitations'].append('Official weather warnings are unavailable from the configured weather provider.')
+
     elif activity_id == 'condensation':
         response['limitations'].append('Indoor surface temperatures are unknown. This does not confirm condensation, dampness, or mould.')
     elif activity_id == 'home-care':
         response['limitations'].append('Outdoor humidity alone cannot show whether ventilation will lower indoor humidity; use indoor sensor readings where available.')
     else:
         response['limitations'].append('Environmental comfort guidance is not medical advice and does not guarantee personal safety.')
+
     if activity_id == 'exercise':
         response['activity_context'] = {
             'type': preferences.get('exercise_type', 'walking'),
