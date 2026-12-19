@@ -8,6 +8,10 @@ import {
 import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts'
 import ActivitiesModule from './ActivitiesModule'
 import BetterImpactMap from './BetterImpactMap'
+import PlannerLanding from './PlannerLanding'
+import DailyActivityPlanner from './DailyActivityPlanner'
+import SmartCommutePlanner from './SmartCommutePlanner'
+import WeatherSimulator from './WeatherSimulator'
 import './styles.css'
 
 type Tab = 'Overview' | 'Activities' | 'My Planner' | 'What If?' | 'Impact Map'
@@ -128,7 +132,7 @@ export default function App() {
     tab === 'Overview' ? <Overview dark={dark} setTab={setTab} />
     : tab === 'Activities' ? <BetterActivities healthMode={healthMode} setHealthMode={setHealthMode} demoMode={healthDemo} setDemoMode={setHealthDemo} />
     : tab === 'My Planner' ? <BetterPlanner healthMode={healthMode} demoMode={healthDemo} />
-    : tab === 'What If?' ? <Simulator />
+    : tab === 'What If?' ? <WeatherSimulator weather={weather} />
     : <ImpactMapPage />
 
   return (
@@ -440,298 +444,24 @@ function BetterActivities(props: any) {
 }
 
 function BetterPlanner({ healthMode, demoMode }: any) {
-  const [laundryMode, setLaundryMode] = useState<'indoor' | 'outdoor'>('outdoor')
-  const [fixingId, setFixingId] = useState<string | null>(null)
-  const [now, setNow] = useState(Date.now())
-  const [wake, setWake] = useState('')
-  const [sleep, setSleep] = useState('')
-  const [walk, setWalk] = useState('')
-  const [laundry, setLaundry] = useState(false)
-  const [commitments, setCommitments] = useState<any[]>([])
-  const [title, setTitle] = useState('')
-  const [commitTime, setCommitTime] = useState('')
-  const [commitDuration, setCommitDuration] = useState('')
-  const [plan, setPlan] = useState<any>(null)
-  const [notice, setNotice] = useState('')
-  const [loading, setLoading] = useState(false)
-  const [healthWarnings, setHealthWarnings] = useState<any>({})
-  const [alerts, setAlerts] = useState<any[]>([])
-
-  useEffect(() => {
-    fetch('/api/profile').then(r => (r.ok ? r.json() : {})).then(p => {
-      if (p.wake_time) setWake(p.wake_time)
-      if (p.sleep_time) setSleep(p.sleep_time)
-      if (p.walking_minutes) setWalk(String(p.walking_minutes))
-      if (p.mode === 'indoor' || p.mode === 'outdoor') setLaundryMode(p.mode)
-      setLaundry(Boolean(p.laundry_needed))
-    }).catch(() => {})
-    fetch('/api/routines').then(r => (r.ok ? r.json() : {})).then(r => setCommitments(Array.isArray(r.commitments) ? r.commitments : [])).catch(() => {})
-  }, [])
-
-  useEffect(() => {
-    if (healthMode) fetch('/api/health-guard/alerts/local-user').then(r => (r.ok ? r.json() : { alerts: [] })).then(x => setAlerts(x.alerts || [])).catch(() => {})
-  }, [healthMode])
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 60000)
-    return () => window.clearInterval(timer)
-  }, [])
-
-  const complete = Boolean(wake && sleep && Number(walk) >= 10 && Number(walk) <= 180)
-
-  const addCommitment = () => {
-    if (!title.trim() || !commitTime || !commitDuration) return setNotice('Add a commitment name, start time, and duration first.')
-    const added = { title: title.trim(), start_time: commitTime, duration_minutes: Number(commitDuration) }
-    setCommitments(c => [...c, added])
-    if (healthMode && /walk/i.test(added.title) && weather.city !== 'Choose a location') {
-      fetch('/api/health-guard/evaluate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user_id: 'local-user', planned_walk_time: added.start_time, baseline_walk_time: wake || added.start_time, sensitivity_level: 'normal', city: weather.city, demo_mode: demoMode }),
-      })
-        .then(r => (r.ok ? r.json() : Promise.reject()))
-        .then(r => setHealthWarnings((x: any) => ({ ...x, [`${added.title}-${added.start_time}`]: r })))
-        .catch(() => {})
-    }
-    setTitle(''); setCommitTime(''); setCommitDuration(''); setNotice('')
-  }
-
-  const generate = async () => {
-    if (!wake || !sleep || !walk) return setNotice('Add your wake time, sleep time, and preferred walk duration first.')
-    if (Number(walk) < 10 || Number(walk) > 180) return setNotice('Walk length must be between 10 and 180 minutes.')
-    if (!weather.latitude) return setNotice('Choose a location first so we can use its live hourly forecast.')
-    setLoading(true); setNotice('')
-    try {
-      const describeFailure = async (response: Response) => {
-        try {
-          const body = await response.json()
-          return typeof body.detail === 'string' ? body.detail : body.detail ? JSON.stringify(body.detail) : `HTTP ${response.status}`
-        } catch {
-          return response.statusText || `HTTP ${response.status}`
-        }
-      }
-      const forecastResponse = await fetch(`/api/weather/forecast?latitude=${weather.latitude}&longitude=${weather.longitude}`)
-      if (!forecastResponse.ok) throw new Error(`Forecast request failed: ${await describeFailure(forecastResponse)}`)
-      const forecast = await forecastResponse.json()
-      const airByTime = forecast.air_quality_hourly || []
-      const hours = forecast.hourly.filter((h: any) => !h.is_observed).slice(0, 24).map((h: any) => {
-        const air = airByTime.find((airHour: any) => airHour.time === h.time)
-        return {
-          time: h.time, temperature: h.temperature, humidity: h.humidity, wind_kph: h.wind_kph,
-          precipitation_probability: h.precipitation_probability, condition: h.condition,
-          european_aqi: air?.european_aqi ?? null, pm2_5: air?.pm2_5 ?? null,
-          cloud_cover: h.cloud_cover, solar_radiation_w_m2: h.solar_radiation_w_m2,
-        }
-      })
-      const profile = { wake_time: wake, sleep_time: sleep, walking_minutes: Number(walk), laundry_needed: laundry, mode: laundryMode }
-      await Promise.all([
-        fetch('/api/profile', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(profile) }),
-        fetch('/api/routines', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ commitments }) }),
-      ])
-      const planResponse = await fetch('/api/planner/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ date: new Date().toISOString().slice(0, 10), profile, commitments, hourly: hours, forecast_fetched_at: forecast.timestamp }),
-      })
-      if (!planResponse.ok) throw new Error(`Planner request failed: ${await describeFailure(planResponse)}`)
-      const next = await planResponse.json()
-      setPlan(next)
-      setFixingId(null)
-    } catch (error: any) {
-      setNotice(error.message ? `Could not generate the plan: ${error.message}` : 'Could not generate the plan. Check your connection and try again.')
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const reschedule = async (item: any, time: string) => {
-    if (!time) return
-    try {
-      const response = await fetch('/api/planner/reschedule', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plan, item_id: item.id, new_time: time }),
-      })
-      if (!response.ok) throw new Error()
-      const data = await response.json()
-      if (!data.updated) throw new Error(data.message || 'This item could not be moved.')
-      setPlan(data.plan); setFixingId(null); setNotice('')
-    } catch (error: any) {
-      setNotice(error.message || 'The planner could not save that time.')
-    }
-  }
-
-  const forecastFetchedAt = plan?.forecast_fetched_at ? new Date(plan.forecast_fetched_at).getTime() : null
-  const forecastAge = forecastFetchedAt === null || !Number.isFinite(forecastFetchedAt) ? null : Math.max(0, Math.floor((now - forecastFetchedAt) / 60000))
-  const forecastIsStale = Boolean(plan?.stale_forecast || (forecastAge !== null && forecastAge > 30))
-
+  const [module, setModule] = useState<'landing' | 'daily' | 'commute'>('landing')
   return (
     <>
-      <PageHead
-        eyebrow="My planner"
-        title="A day shaped around your life"
-        text="Fixed commitments stay fixed. We arrange the flexible moments around them, using the next 24 hours of live forecast."
-      />
-
-      <div className="ww-split-planner">
-        {/* Setup column */}
-        <section className="ww-card">
-          <div className="ww-card-h">
-            <div className="ww-step-badge"><CalendarDays size={18} strokeWidth={1.25} /></div>
-            <div>
-              <h3 className="ww-h3">Your day, in three steps</h3>
-              <p className="ww-sub">Everything here is saved on this device.</p>
-            </div>
-          </div>
-
-          <div className="ww-step">
-            <div className="ww-step-h"><span className="ww-step-n">i.</span><span className="ww-step-t">Available hours</span></div>
-            <div className="ww-grid2">
-              <label className="ww-field"><span>Wake up</span><input value={wake} onChange={e => setWake(e.target.value)} type="time" /></label>
-              <label className="ww-field"><span>Sleep</span><input value={sleep} onChange={e => setSleep(e.target.value)} type="time" /></label>
-            </div>
-            <label className="ww-field ww-mt"><span>Preferred walk length (minutes)</span>
-              <input value={walk} onChange={e => setWalk(e.target.value.replace(/\D/g, ''))} inputMode="numeric" placeholder="For example, 30" />
-            </label>
-            <label className="ww-check">
-              <span><b>I need to do laundry</b><small>We’ll look for a lower-risk drying start.</small></span>
-              <input checked={laundry} onChange={e => setLaundry(e.target.checked)} type="checkbox" />
-            </label>
-            {laundry && (
-              <label className="ww-field ww-mt"><span>Drying mode</span>
-                <select value={laundryMode} onChange={e => setLaundryMode(e.target.value as 'indoor' | 'outdoor')}>
-                  <option value="outdoor">Outdoor</option>
-                  <option value="indoor">Indoor</option>
-                </select>
-              </label>
-            )}
-          </div>
-
-          <div className="ww-step">
-            <div className="ww-step-h"><span className="ww-step-n">ii.</span><span className="ww-step-t">Fixed commitments</span></div>
-            <p className="ww-sub" style={{ marginTop: 0 }}>Work, school, appointments, or anything the planner must not move automatically.</p>
-            <div className="ww-commit-row">
-              <label className="ww-field"><span>Name</span><input value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. Doctor appointment" /></label>
-              <label className="ww-field"><span>Start</span><input value={commitTime} onChange={e => setCommitTime(e.target.value)} type="time" /></label>
-              <label className="ww-field"><span>Minutes</span><input value={commitDuration} onChange={e => setCommitDuration(e.target.value.replace(/\D/g, ''))} inputMode="numeric" placeholder="30" /></label>
-            </div>
-            <button type="button" onClick={addCommitment} className="ww-btn ww-btn-link ww-add">+ Add commitment</button>
-
-            {commitments.length > 0 && (
-              <div className="ww-list">
-                {commitments.map((c, i) => {
-                  const warning = healthWarnings[`${c.title}-${c.start_time}`]
-                  return (
-                    <div key={`${c.title}${i}`} className="ww-listitem">
-                      <div className="ww-listitem-h">
-                        <span><b>{c.start_time}</b> &nbsp;{c.title} · {c.duration_minutes} min</span>
-                        <button type="button" className="ww-remove" aria-label={`Remove ${c.title}`} onClick={() => setCommitments(x => x.filter((_, n) => n !== i))}><X size={14} strokeWidth={1.3} /></button>
-                      </div>
-                      {(warning?.risk_level === 'high' || warning?.risk_level === 'critical') && (
-                        <div className="ww-warnbox">
-                          <b>This walk falls in a high-risk cold window.</b> Delay by {warning.recommended_delay_minutes} minutes?
-                          {warning.alternative_window && (
-                            <button type="button" onClick={() => setCommitments(xs => xs.map((item, n) => (n === i ? { ...item, start_time: warning.alternative_window.start } : item)))}>Reschedule</button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </div>
-
-          <button type="button" onClick={generate} disabled={!complete || loading} className="ww-btn ww-btn-solid ww-btn-wide" style={{ marginTop: 34 }}>
-            {loading ? 'Creating your plan…' : 'Create my weather-aware plan'} <ArrowRight size={16} strokeWidth={1.4} />
-          </button>
-          {notice && <p role="status" className="ww-notice" style={{ textAlign: 'center' }}>{notice}</p>}
-
-          {healthMode && (
-            <div className="ww-alerts">
-              <p className="ww-eyebrow">Family alert history</p>
-              {alerts.length === 0
-                ? <p className="ww-alert">No family alerts have been sent.</p>
-                : alerts.slice(0, 3).map((alert: any, i: number) => (
-                  <p key={i} className="ww-alert"><b>{alert.risk_level}</b> · {alert.delivery_mode} · {new Date(alert.created_at).toLocaleString()}</p>
-                ))}
-            </div>
-          )}
-        </section>
-
-        {/* Timeline column */}
-        <section className="ww-card">
-          <div className="ww-card-h">
-            <div>
-              <h3 className="ww-h3">Your suggested timeline</h3>
-              <p className="ww-sub">{plan ? 'Built from your saved details and the next 24 hours of forecast data.' : 'Complete the setup to generate a plan.'}</p>
-            </div>
-            <div className="ww-tl-head-r">
-              {plan && <span className={'ww-age' + (forecastIsStale ? ' is-stale' : '')}>{forecastAge === null ? 'Update time unavailable' : `Updated ${forecastAge} min ago`}</span>}
-              {plan && forecastIsStale && <button type="button" className="ww-btn ww-btn-ghost" onClick={generate} disabled={loading}>Refresh forecast</button>}
-              <button type="button" className="ww-btn ww-btn-ghost" onClick={generate} disabled={!complete || loading}>{loading ? 'Replanning…' : 'Replan'}</button>
-            </div>
-          </div>
-
-          {!plan ? (
-            <div className="ww-empty">
-              <div>
-                <CalendarDays size={26} strokeWidth={1} style={{ color: 'var(--ink-3)' }} />
-                <p className="ww-serif-lg" style={{ marginTop: 18 }}>No generic schedule here</p>
-                <p className="ww-sub">Set your hours and commitments on the left. We’ll suggest only flexible tasks that fit around them, and explain every choice.</p>
-              </div>
-            </div>
-          ) : (
-            <>
-              <p className="ww-explain"><b>How this plan works.</b> {plan.explanation}</p>
-              <ol className="ww-tl">
-                {plan.items.map((item: any) => {
-                  const flagged = Boolean(item.warning || item.needs_attention)
-                  return (
-                    <li key={item.id} className={'ww-tl-item' + (item.fixed ? ' is-fixed' : '') + (flagged ? ' is-warn' : '')}>
-                      <div className="ww-tl-time">{item.time || <small>Choose</small>}</div>
-                      <div className="ww-tl-body">
-                        <div className="ww-tl-top">
-                          <span className="ww-tag">{item.fixed ? 'Fixed' : 'Flexible'}</span>
-                          <span className="ww-tl-dur">{item.duration_minutes} min</span>
-                        </div>
-                        <h4 className="ww-tl-title">{item.title}</h4>
-                        {flagged && <p role="status" className="ww-tl-warn">{item.warning || 'This activity needs your attention.'}</p>}
-                        <details className="ww-why">
-                          <summary>Why this time</summary>
-                          <p>{item.reason}</p>
-                          {item.factors?.length > 0 && (
-                            <ul>{item.factors.slice(0, 2).map((factor: string, index: number) => <li key={index}>— {factor}</li>)}</ul>
-                          )}
-                        </details>
-                        <div className="ww-tl-actions">
-                          {flagged && (
-                            <button type="button" className="ww-btn ww-btn-ghost ww-btn-solid"
-                              onClick={() => (item.suggested_time ? reschedule(item, item.suggested_time) : setFixingId(item.id))}>
-                              Fix{item.suggested_time ? ` · ${item.suggested_time}` : ''}
-                            </button>
-                          )}
-                          {!item.fixed && (
-                            <label className="ww-mini"><span>Move to</span>
-                              <input defaultValue={item.time || ''} onBlur={e => reschedule(item, e.target.value)} type="time" />
-                            </label>
-                          )}
-                          {fixingId === item.id && !item.suggested_time && (
-                            <label className="ww-mini"><span>Choose time</span>
-                              <input autoFocus defaultValue={item.time || ''} onBlur={e => reschedule(item, e.target.value)} type="time" />
-                            </label>
-                          )}
-                        </div>
-                      </div>
-                    </li>
-                  )
-                })}
-              </ol>
-              <p className="ww-plan-foot">Fixed commitments are never moved automatically. Use Fix to apply a weather suggestion, or choose a different time.</p>
-            </>
-          )}
-        </section>
-      </div>
+      {module === 'landing' && <PlannerLanding onPick={m => setModule(m)} />}
+      {module === 'daily' && (
+        <DailyActivityPlanner
+          healthMode={healthMode}
+          demoMode={demoMode}
+          onBack={() => setModule('landing')}
+          weather={weather}
+        />
+      )}
+      {module === 'commute' && (
+        <SmartCommutePlanner
+          onBack={() => setModule('landing')}
+          weather={weather}
+        />
+      )}
     </>
   )
 }
