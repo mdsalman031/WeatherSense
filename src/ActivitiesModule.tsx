@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity, Bike, BriefcaseBusiness, CloudSun, Home, Shirt, Sparkles, Sun, Wind, X,
 } from 'lucide-react'
+import { createPortal } from 'react-dom'
 import './modules.css'
 
 type WeatherSummary = {
@@ -131,13 +132,6 @@ function tone(status?: string): 'good' | 'warn' | 'bad' | 'neutral' {
   return 'neutral'
 }
 
-function headline(status?: string) {
-  if (status === 'Good') return 'Good time for'
-  if (status === 'Moderate') return 'Workable, with care'
-  if (status === 'Poor') return 'Best to wait'
-  return 'No data for'
-}
-
 function bestTimeLabel(period: string, w?: ActivityWindow) {
   if (!w?.time_window) return 'No suitable window'
   return period === 'next_7_days' && w.time
@@ -213,8 +207,7 @@ function Timeline({ windows }: { windows: ActivityWindow[] }) {
 }
 
 /* ─────────────────────────────────────────────────────────────────────────
-   Activity card — 4-up grid. Active card gets a quiet accent so the user
-   can see which one the mini view below is describing.
+   Activity card — grid item. Clicking it opens the popup.
    ───────────────────────────────────────────────────────────────────────── */
 function ActivityCard({
   activity, result, active, loading, period, onSelect,
@@ -236,7 +229,7 @@ function ActivityCard({
     <button
       type="button"
       onClick={onSelect}
-      aria-pressed={active}
+      aria-haspopup="dialog"
       className={'ww-am-card' + (active ? ' is-active' : '')}
     >
       <span className="ww-am-card-ic"><Icon size={16} strokeWidth={1.3} /></span>
@@ -250,15 +243,16 @@ function ActivityCard({
 }
 
 /* ─────────────────────────────────────────────────────────────────────────
-   Detail modal — floats centered on every viewport. Backdrop click and
-   Escape close. Focus trap + scroll lock + focus restore.
+   Detail popup — centred, animates in and out. Closes on Escape, backdrop
+   click or the close button. Locks page scroll and restores focus.
    ───────────────────────────────────────────────────────────────────────── */
 function DetailModal({
-  activity, result, activityId, period, preferences, healthMode, setHealthMode,
+  activity, result, loading, activityId, period, preferences, healthMode, setHealthMode,
   updatePreference, onClose,
 }: {
   activity: ActivityDefinition
   result: ActivityResult | null
+  loading: boolean
   activityId: string
   period: string
   preferences: Record<string, any>
@@ -272,12 +266,24 @@ function DetailModal({
   const status = best?.status || result?.status
   const t = tone(status)
   const dialogRef = useRef<HTMLDivElement>(null)
-  const previousFocus = useRef<Element | null>(null)
+  const [closing, setClosing] = useState(false)
+
+  /* Animated close: play the exit, then unmount through the parent. */
+  const close = () => {
+    if (closing) return
+    setClosing(true)
+    window.setTimeout(onClose, 240)
+  }
+  const closeRef = useRef(close)
+  closeRef.current = close
 
   useEffect(() => {
-    previousFocus.current = document.activeElement
+    const previous = document.activeElement
+    const scroll = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { onClose(); return }
+      if (e.key === 'Escape') { closeRef.current(); return }
       if (e.key === 'Tab' && dialogRef.current) {
         const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
           'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
@@ -292,13 +298,15 @@ function DetailModal({
     document.addEventListener('keydown', onKey)
     const focusTimer = window.setTimeout(() => {
       dialogRef.current?.querySelector<HTMLElement>('[data-autofocus]')?.focus()
-    }, 30)
+    }, 60)
+
     return () => {
       document.removeEventListener('keydown', onKey)
+      document.body.style.overflow = scroll
       window.clearTimeout(focusTimer)
-      if (previousFocus.current instanceof HTMLElement) previousFocus.current.focus()
+      if (previous instanceof HTMLElement) previous.focus()
     }
-  }, [onClose])
+  }, [])
 
   const c = result?.current_conditions || {}
   const facts: [string, any][] = [
@@ -413,13 +421,15 @@ function DetailModal({
     settingsBody = <p className="ww-am-foot">Recommendations use hourly rain, wind, temperature, and air-quality forecasts. No custom schedule is needed.</p>
   }
 
-  return (
-    <div
-      ref={dialogRef}
-      className="ww-am-modal"
-      role="dialog"
-      aria-label="Activity details"
-    >
+  return createPortal(
+    <div className={'ww-am-scrim' + (closing ? ' is-closing' : '')} onMouseDown={e => { if (e.target === e.currentTarget) close() }}>
+      <div
+        ref={dialogRef}
+        className={'ww-am-modal' + (closing ? ' is-closing' : '')}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ww-am-modal-title"
+      >
         <header className="ww-am-modal-head">
           <div className="ww-am-modal-head-l">
             <span className="ww-am-modal-ic"><Icon size={20} strokeWidth={1.2} /></span>
@@ -438,7 +448,7 @@ function DetailModal({
             <button
               type="button"
               className="ww-am-modal-close"
-              onClick={onClose}
+              onClick={close}
               aria-label="Close details"
               data-autofocus
             >
@@ -449,7 +459,15 @@ function DetailModal({
 
         <div className="ww-am-modal-body">
           {!result ? (
-            <p className="ww-am-foot">No recommendation data is available for this activity yet.</p>
+            loading ? (
+              <div className="ww-am-modal-skel" aria-label="Loading recommendation">
+                <div className="ww-skel" style={{ height: 34, width: '38%' }} />
+                <div className="ww-skel" style={{ height: 18, width: '64%', marginTop: 14 }} />
+                <div className="ww-skel" style={{ height: 64, marginTop: 20 }} />
+              </div>
+            ) : (
+              <p className="ww-am-foot">No recommendation data is available for this activity yet.</p>
+            )
           ) : (
             <>
               <section className="ww-am-modal-section">
@@ -626,7 +644,8 @@ function DetailModal({
           )}
         </div>
       </div>
-  )
+    </div>
+  ,document.body)
 }
 
 /* ─────────────────────────────────────────────────────────────────────────
@@ -722,24 +741,23 @@ export default function ActivitiesModule({
   const updatePreference = (key: string, value: any) =>
     setPreferences(current => ({ ...current, [key]: value }))
 
-  /* Guard: clicking the already-active activity is a no-op. */
-  const updateActivity = (id: string) => {
-    if (id === activityId) return
-    setActivityId(id)
-    setError('')
+  /* Selecting a card changes the active activity and opens its popup. */
+  const openActivity = (id: string) => {
+    if (id !== activityId) {
+      setActivityId(id)
+      setError('')
+    }
+    setModalOpen(true)
   }
 
   const selected = activities.find(a => a.id === activityId)
-  const selectedWindow = result?.windows?.[0]
+  const currentDate = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' }).format(new Date())
   const liveWeather = result ? result.current_conditions : null
   const displayedTemperature = liveWeather ? liveWeather.temperature : weather.temp
   const displayedFeelsLike = liveWeather ? liveWeather.feels_like : weather.feels
   const displayedHumidity = liveWeather ? liveWeather.humidity : weather.humidity
   const displayedWind = liveWeather ? liveWeather.wind_kph : weather.wind
   const displayedAqi = liveWeather ? liveWeather.european_aqi : weather.aqi
-  const currentDate = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' }).format(new Date())
-  const ActiveIcon = iconByActivity[activityId] || Sparkles
-  const hasLocation = weather.latitude != null && weather.longitude != null
 
   return (
     <div className="ww-am">
@@ -799,11 +817,11 @@ export default function ActivitiesModule({
 
       {overviewError && <p role="status" className="ww-am-notice">{overviewError}</p>}
 
-      {/* ── All activities grid — FIRST, always visible ────────── */}
+      {/* All activities — click one to open its popup */}
       <section className="ww-am-gridsection">
         <div className="ww-am-gridhead">
           <h3 className="ww-am-eyebrow">All activities</h3>
-          <p className="ww-am-gridhint">Pick one to see its full answer below</p>
+          <p className="ww-am-gridhint">Select an activity to open its full answer</p>
         </div>
         {(loadingCatalog || loadingOverview) && activities.length === 0 ? (
           <div className="ww-am-cardgrid">
@@ -819,87 +837,19 @@ export default function ActivitiesModule({
                 active={activity.id === activityId}
                 loading={loadingOverview}
                 period={period}
-                onSelect={() => updateActivity(activity.id)}
+                onSelect={() => openActivity(activity.id)}
               />
             ))}
           </div>
         )}
       </section>
 
-      {/* ── Mini view — the glance answer for the selected activity ── */}
-      {selected && (
-        <section className="ww-am-hero">
-          <div className="ww-am-hero-top">
-            <span className="ww-am-hero-ic"><ActiveIcon size={22} strokeWidth={1.2} /></span>
-            <div className="ww-am-hero-id">
-              <p className="ww-am-eyebrow">
-                {loading && !result ? 'Calculating…'
-                  : selectedWindow?.status || result?.status
-                    ? headline(selectedWindow?.status || result?.status)
-                    : 'Weather-based recommendation'}
-              </p>
-              <h2 className="ww-am-hero-name">{selected.name}</h2>
-            </div>
-            {result && (selectedWindow?.status || result.status) && (
-              <span className={'ww-am-pill ww-tone-' + tone(selectedWindow?.status || result.status)}>
-                <i className="ww-am-dot" />{selectedWindow?.status || result.status}
-              </span>
-            )}
-          </div>
-
-          {!hasLocation && (
-            <p className="ww-am-hero-empty">Choose a location to calculate a recommendation.</p>
-          )}
-
-          {hasLocation && loading && !result && (
-            <div className="ww-am-hero-loading">
-              <div className="ww-skel" style={{ height: 34, width: '38%' }} />
-              <div className="ww-skel" style={{ height: 18, width: '64%', marginTop: 14 }} />
-              <div className="ww-skel" style={{ height: 64, marginTop: 20 }} />
-            </div>
-          )}
-
-          {error && <p role="alert" className="ww-am-notice">{error}</p>}
-
-          {hasLocation && !loading && result && (
-            <>
-              <p className="ww-am-hero-time">{bestTimeLabel(period, selectedWindow)}</p>
-              <p className="ww-am-hero-reason">
-                {selectedWindow?.reasons?.[0] || result.reasons?.[0] || 'Weather explanation unavailable.'}
-              </p>
-              <Timeline windows={result.windows} />
-
-              {result.windows.length > 1 && (
-                <div className="ww-am-hero-windows">
-                  <p className="ww-am-eyebrow">Other good windows</p>
-                  <ul>
-                    {result.windows.slice(1, 4).map((w, i) => (
-                      <li key={i}>
-                        <span>{bestTimeLabel(period, w)}</span>
-                        <em>{w.reasons?.[0]}</em>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              <button
-                type="button"
-                className="ww-am-details-btn"
-                onClick={() => setModalOpen(true)}
-              >
-                View full details
-              </button>
-            </>
-          )}
-        </section>
-      )}
-
-      {/* ── Full-detail modal — floats centered ───────────────── */}
+      {/* Popup */}
       {modalOpen && selected && (
         <DetailModal
           activity={selected}
           result={result}
+          loading={loading}
           activityId={activityId}
           period={period}
           preferences={preferences}
@@ -910,6 +860,5 @@ export default function ActivitiesModule({
         />
       )}
     </div>
-    
   )
 }
