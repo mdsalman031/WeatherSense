@@ -4,7 +4,7 @@ import { feature } from "topojson-client";
 import { Search, Thermometer, Droplets, Wind, CloudRain, Sun, Gauge, Loader2 } from "lucide-react";
 import "./modules.css";
 
-const API = "http://localhost:8000/api/weather";
+const API = "/api/weather";
 const WORLD_URL = "https://cdn.jsdelivr.net/npm/world-atlas@2/countries-110m.json";
 
 type Country = {
